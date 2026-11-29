@@ -87,7 +87,8 @@ function renderLive(d) {
     (cols.length ? `<th>TB</th><th>W</th>` : "");
   const tb = document.querySelector("#tbl tbody");
   tb.innerHTML = "";
-  for (const e of d.entries) {
+  const rows = [...d.entries].sort((a, b) => (b.wins ?? 0) - (a.wins ?? 0));
+  for (const e of rows) {
     const tr = document.createElement("tr");
     tr.innerHTML = `<td class="name">${e.handle}</td><td>${e.wins}</td><td>${e.tb ?? "–"}</td>` +
       cols.map(x => pickCell(x.g, e.picks ? e.picks[x.i] : null)).join("") +
