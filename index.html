@@ -45,9 +45,14 @@ const pct = x => x >= 0.995 ? "100%" : x < 0.0005 ? "–" : (x * 100).toFixed(x 
 const $ = id => document.getElementById(id);
 
 function gameCols(d) {
-  // indices of game columns to display, honoring "hide finished games"
+  // indices of game columns to display, honoring "hide finished games";
+  // finished games first, then live, then upcoming (kickoff order within
+  // each group), so a game moves to the front once it completes
   const hide = $("hideDone").checked;
-  return d.games.map((g, i) => ({g, i})).filter(x => !hide || x.g.status !== "final");
+  const rank = g => g.status === "final" ? 0 : g.status === "in_progress" ? 1 : 2;
+  return d.games.map((g, i) => ({g, i}))
+    .filter(x => !hide || x.g.status !== "final")
+    .sort((a, b) => rank(a.g) - rank(b.g) || a.i - b.i);
 }
 function gameHeader(g) {
   // result if finished, otherwise home-side win probability
