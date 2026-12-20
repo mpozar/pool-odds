@@ -10,6 +10,15 @@ name: live-tick
 #     (Thursday night, Sunday slate lock), exactly when coverage must start
 #   - schedule: best-effort backup, mainly for Monday night and settles
 #   - workflow_dispatch: manual, the Mac agent's poke, and self-chaining
+#
+# Resilience rules (2026-12-20 audit, after fp-results' week 15 outage):
+#   - every JSON file is validated after each pull and before each commit;
+#     a corrupt file is restored from the newest commit that parses, so one
+#     bad push (conflict markers) can no longer crash the loop or the site
+#   - a failing tick is retried, not fatal; 5 failures in a row end the run
+#     and live-restart.yml dispatches a fresh one
+#   - sleeps are sliced: a queued run (snapshot push, poke, cron) takes over
+#     within a minute instead of waiting hours behind this one
 
 on:
   workflow_dispatch:
@@ -71,10 +80,66 @@ jobs:
           git config user.name "pool-live-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           END=$((SECONDS + 19800))   # 5.5h budget inside the 6h job limit
+          FAILS=0
+
+          valid_json() {  # $1: path. 0 when it parses and carries no conflict markers
+            [ -f "$1" ] || return 0
+            if grep -qE '^(<<<<<<<|=======|>>>>>>>)' "$1"; then return 1; fi
+            python -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null
+          }
+          restore_valid() {  # $1: path. Put back the newest committed version that parses
+            local c
+            for c in $(git rev-list -n 40 HEAD -- "$1"); do
+              if git show "$c:$1" 2>/dev/null | python -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
+                git checkout -q "$c" -- "$1"
+                echo "::warning::$1 was corrupt; restored the version from $c"
+                return 0
+              fi
+            done
+            echo "::error::$1 is corrupt and no valid version exists in the last 40 commits"
+            return 1
+          }
+          check_tree() {  # validate every JSON the site serves; repair what can be repaired
+            local f rc=0
+            for f in data.json live/snapshot.json live/state.json history_*.json week_*.json; do
+              [ -f "$f" ] || continue
+              valid_json "$f" || restore_valid "$f" || rc=1
+            done
+            return $rc
+          }
+          sync_tree() {  # discard local machine-written noise, then fast-forward to origin
+            git checkout -q -- . || true
+            if ! git pull -q --rebase --autostash; then
+              git rebase --abort 2>/dev/null || true
+              echo "::warning::pull failed; resetting to origin/main"
+              git fetch -q origin && git reset -q --hard origin/main || true
+            fi
+          }
+          handoff_pending() {  # a run is waiting on the concurrency group (push, poke, cron, chain)
+            local n
+            # a cron firing does not count: it is pure redundancy and the
+            # swap would cost ~90 s of coverage every 20 min during games
+            n=$(gh run list --workflow=live.yml -L15 --json status,event \
+                  --jq '[.[] | select(.event!="schedule") | select(.status=="queued" or .status=="pending" or .status=="waiting" or .status=="requested")] | length' 2>/dev/null) || n=0
+            [ "${n:-0}" -gt 0 ]
+          }
+          nap() {  # sleep $1 seconds in 60 s slices, yielding to a queued run
+            local left=$1 s
+            while [ "$left" -gt 0 ]; do
+              if handoff_pending; then echo "a newer run is queued; handing the window to it"; exit 0; fi
+              s=$(( left < 60 ? left : 60 )); sleep "$s"; left=$((left - s))
+            done
+          }
+          failed() {  # $1: what. Count consecutive failures; give up after 5 (live-restart.yml takes over)
+            FAILS=$((FAILS + 1))
+            echo "::warning::$1 failed (${FAILS} in a row)"
+            if [ "$FAILS" -ge 5 ]; then echo "::error::5 consecutive failures; ending this run"; exit 1; fi
+            nap 120
+          }
           chain() {
             # the hand-off is the chain's weak link: verify it, loudly. A
-            # failed step here means a failure email, and the cron/poke
-            # layers restart coverage later.
+            # failed step here means a failure email, and live-restart.yml,
+            # the cron and the poke layers restart coverage later.
             for i in 1 2 3; do
               gh workflow run live.yml -f chain=1 && { echo "re-dispatched successor"; return 0; }
               sleep 20
@@ -82,9 +147,29 @@ jobs:
             echo "::error::could not dispatch successor run"
             return 1
           }
+          publish() {  # commit and push whatever tick wrote, if it validates
+            [ -n "$(git status --porcelain)" ] || return 1
+            if ! check_tree; then
+              echo "::error::generated JSON did not validate; discarding this tick's output"
+              git checkout -q -- .; return 1
+            fi
+            git add -A
+            git commit -q -m "week $(python -c 'import json;print(json.load(open("data.json"))["week"])') update"
+            local i
+            for i in 1 2 3; do
+              git push -q && return 0
+              git pull -q --rebase || { git rebase --abort 2>/dev/null || true; break; }
+            done
+            echo "::warning::push failed; resetting to origin/main (the next tick regenerates)"
+            git fetch -q origin && git reset -q --hard origin/main || true
+            return 1
+          }
+
           while :; do
-            git pull -q --rebase --autostash || true
-            NEXT=$(python live/tick.py --next)
+            sync_tree
+            check_tree || { failed "tree validation"; continue; }
+            NEXT=$(python live/tick.py --next) || { failed "tick --next"; continue; }
+            FAILS=0
             echo "next=${NEXT}s"
             if [ "$NEXT" -lt 0 ]; then echo "nothing pending; chain ends"; exit 0; fi
             if [ "$NEXT" -gt 0 ]; then
@@ -92,25 +177,18 @@ jobs:
               # sleeping, hand long ones back to push/cron/poke triggers
               if [ "$NEXT" -gt 28800 ]; then echo "next window ${NEXT}s away; chain ends"; exit 0; fi
               REM=$((END - SECONDS - 420))
-              if [ "$NEXT" -le "$REM" ]; then sleep "$NEXT"; continue; fi
+              if [ "$NEXT" -le "$REM" ]; then nap "$NEXT"; continue; fi
               # longer than this job's budget: sleep the budget out, THEN hand off
-              [ "$REM" -gt 60 ] && sleep "$REM"
+              [ "$REM" -gt 60 ] && nap "$REM"
               chain; exit 0
             fi
-            python live/tick.py
-            if [ -n "$(git status --porcelain)" ]; then
-              git add -A
-              git commit -q -m "week $(python -c 'import json;print(json.load(open("data.json"))["week"])') update"
-              for i in 1 2 3; do git push -q && break; git pull -q --rebase || exit 1; done
-              CHANGED=1
-            else
-              CHANGED=0
-            fi
-            ACTIVE=$(python live/tick.py --active)
+            python live/tick.py || { failed "tick"; continue; }
+            if publish; then CHANGED=1; else CHANGED=0; fi
+            ACTIVE=$(python live/tick.py --active) || ACTIVE=1
             if [ "$CHANGED" -eq 0 ] && [ "$ACTIVE" -eq 0 ]; then
               echo "no change, nothing live or imminent; chain ends"
               exit 0
             fi
             if [ $((SECONDS + 420)) -gt "$END" ]; then chain; exit 0; fi
-            sleep 300
+            nap 300
           done

@@ -1,0 +1,39 @@
+name: live-restart
+
+# Self-healing for the live-tick chain: when a live-tick run FAILS (a crash,
+# a corrupt pull, a timeout), the self-dispatch chain dies with it and the
+# */5 crons are too unreliable to count on. This restarts the chain once the
+# failed run is over, bounded so a persistent bug cannot loop forever: no
+# restart while another live-tick run is alive or queued, and none after 4
+# failures inside an hour (then a human looks at the failure emails).
+
+on:
+  workflow_run:
+    workflows: [live-tick]
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: live-restart
+  cancel-in-progress: true
+
+jobs:
+  restart:
+    if: github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'timed_out'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          sleep 60   # let GitHub settle the failed run's state and any queued successor
+          alive=$(gh run list --repo "$REPO" --workflow=live.yml -L15 --json status \
+                    --jq '[.[] | select(.status=="queued" or .status=="pending" or .status=="waiting" or .status=="requested" or .status=="in_progress")] | length')
+          if [ "${alive:-0}" -gt 0 ]; then echo "a live-tick run is already alive or queued; nothing to do"; exit 0; fi
+          since=$(date -u -d '-60 min' +%Y-%m-%dT%H:%M:%SZ)
+          fails=$(gh run list --repo "$REPO" --workflow=live.yml -L30 --status failure --created ">=$since" --json databaseId --jq 'length')
+          if [ "${fails:-0}" -ge 4 ]; then echo "::error::${fails} live-tick failures in the last hour; not restarting (needs a human)"; exit 1; fi
+          gh workflow run live.yml --repo "$REPO" -f chain=1
+          echo "restarted the live-tick chain after run ${{ github.event.workflow_run.id }} (${{ github.event.workflow_run.conclusion }})"
