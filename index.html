@@ -20,6 +20,7 @@
   td.pick { text-align: center; font-size: .82rem; }
   td.ok  { background: color-mix(in srgb, #2e8540 50%, transparent); }
   td.bad { background: color-mix(in srgb, #b0342a 45%, transparent); }
+  td.tie { background: color-mix(in srgb, CanvasText 12%, transparent); } /* push: no win for anyone */
   tr.money td { font-weight: 600; }
   .nav { display: flex; gap: 14px; font-size: .85rem; margin: 4px 0 10px; }
   .nav a { opacity: .7; }
@@ -63,7 +64,7 @@ function gameHeader(g) {
 function pickCell(g, pick) {
   if (!pick) return `<td class="pick">–</td>`;
   let cls = "pick", sty = "";
-  if (g.status === "final" && g.winner) cls += pick === g.winner ? " ok" : " bad";
+  if (g.status === "final" && g.winner) cls += g.winner === "TIE" ? " tie" : pick === g.winner ? " ok" : " bad";
   else if (g.status === "in_progress" && g.p_home != null) {
     // live: shade by the pick's current win probability; the gray base fades
     // out with certainty so 100%/0% matches the final ok/bad colors exactly

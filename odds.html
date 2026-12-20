@@ -54,6 +54,7 @@
   th.pk { font-size: .64rem; padding: 2px 3px; text-align: center; line-height: 1.25; }
   td.ok  { background: color-mix(in srgb, #2e8540 50%, transparent); }
   td.bad { background: color-mix(in srgb, #b0342a 45%, transparent); }
+  td.tie { background: color-mix(in srgb, CanvasText 12%, transparent); } /* push: no win for anyone */
   .up { color: #3f9e4d; } .down { color: #c2443c; }
   footer { margin-top: 26px; font-size: .75rem; opacity: .5; }
 </style>
@@ -307,7 +308,7 @@ function renderTable() {
       const p = hist.picks[i][gi];
       let cls = "pk", sty = "";
       const [, , wp, st] = r.g[gi];
-      if (p && win[gi] && win[gi] !== "TIE") cls += p === win[gi] ? " ok" : " bad";
+      if (p && win[gi]) cls += win[gi] === "TIE" ? " tie" : p === win[gi] ? " ok" : " bad";
       else if (p && st === 1 && wp != null) {
         // live: shade by the pick's current win probability; the gray base fades
         // out with certainty so 100%/0% matches the final ok/bad colors exactly
