@@ -322,9 +322,10 @@ def gate(snap: dict) -> str | None:
     on a different week, or the settle hasn't been archived yet."""
     now = _now()
     state = load_state(snap["week"])
-    old_week = None
+    old_week = old_updated = None
     try:
-        old_week = json.loads((ROOT / "data.json").read_text()).get("week")
+        _old = json.loads((ROOT / "data.json").read_text())
+        old_week, old_updated = _old.get("week"), _old.get("updated")
     except (OSError, ValueError):
         pass
     n_picked = sum(1 for e in snap["entries"] if e["picks"])
@@ -336,6 +337,10 @@ def gate(snap: dict) -> str | None:
         return None
     if old_week != snap["week"]:
         return "page on another week"
+    if old_updated and snap.get("generated", "") > old_updated:
+        # a reveal can land between game windows (e.g. a lock published late
+        # after the machine wakes); fold it in instead of waiting for kickoff
+        return "snapshot newer than page"
     for g in snap["games"]:
         start = _iso(g["startsAt"])
         if timedelta(0) <= start - now <= timedelta(minutes=45):
